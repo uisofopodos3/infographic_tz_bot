@@ -1,0 +1,185 @@
+# bot.py — Telegram-бот для выдачи ТЗ
+import asyncio
+import logging
+import requests
+from googleapiclient.discovery import build
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    ConversationHandler,
+)
+
+# --- НАСТРОЙКИ ---
+BOT_TOKEN = "ВСТАВЬ_СВОЙ_ТОКЕН_ЗДЕСЬ"
+SHEET_ID = "1DrgRkdYPN-pjJ8Z5uOSp3dELS2nBiMwxHzz-RwYC1Ro"  # ← ID твоей таблицы
+CHANNELS = ["@channel1", "@channel2", "@channel3"]  # ← замени на свои каналы
+CHANNEL_IDS = ["-1001234567890", "-1001234567891", "-1001234567892"]  # ← ID каналов
+# ----------------
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+AWAITING_CHECK = 1
+
+def get_data_from_sheet():
+    try:
+        # Используем публичный доступ к Google Sheets (таблица должна быть "для всех")
+        url = f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET_ID}/values/A1:G"
+        response = requests.get(url)
+        data = response.json()
+        rows = data.get("values", [])
+        if not rows:
+            return []
+        keys = rows[0]
+        return [dict(zip(keys, row)) for row in rows[1:] if row]
+    except Exception as e:
+        logger.error(f"Ошибка при загрузке данных из таблицы: {e}")
+        return []
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    keyboard = [[InlineKeyboardButton("Подписаться на каналы", callback_data="subscribe")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await update.message.reply_text(
+        "Привет! 👋\n\n"
+        "Я — бот, который помогает дизайнерам создавать реалистичные ТЗ для портфолио.\n"
+        "Но сначала нужно подтвердить подписку:",
+        reply_markup=reply_markup
+    )
+    return AWAITING_CHECK
+
+async def show_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    channels_text = "\n".join(f"• {ch}" for ch in CHANNELS)
+    text = f"Подпишитесь на все каналы:\n\n{channels_text}"
+    keyboard = [[InlineKeyboardButton("Я подписался — проверить!", callback_data="check_subscription")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    await query.edit_message_text(text=text, reply_markup=reply_markup)
+
+async def check_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user_id = query.from_user.id
+
+    not_subscribed = []
+    for channel_id in CHANNEL_IDS:
+        try:
+            member = await context.bot.get_chat_member(chat_id=channel_id, user_id=user_id)
+            if member.status not in ["member", "administrator", "creator"]:
+                not_subscribed.append(channel_id)
+        except Exception as e:
+            logger.error(f"Ошибка проверки подписки на {channel_id}: {e}")
+            not_subscribed.append(channel_id)
+
+    if not_subscribed:
+        channels_list = "\n".join(CHANNELS)
+        keyboard = [[InlineKeyboardButton("Проверить снова", callback_data="check_subscription")]]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(
+            text=f"❌ Вы ещё не подписаны на все каналы.\n\nПожалуйста, подпишитесь на:\n{channels_list}\n\nИ нажмите «Проверить снова».",
+            reply_markup=reply_markup
+        )
+    else:
+        keyboard = [
+            [InlineKeyboardButton("Получить случайное ТЗ", callback_data="random_task")],
+            [InlineKeyboardButton("Как использовать ТЗ", callback_data="tips")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+        await query.edit_message_text(
+            text="✅ Отлично! Вы подписаны.\n\nТеперь вы можете получить ТЗ:",
+            reply_markup=reply_markup
+        )
+
+async def send_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    products = get_data_from_sheet()
+    if not products:
+        await query.message.reply_text("⚠️ Нет данных в таблице.")
+        return
+
+    import random
+    task = random.choice(products)
+
+    md_text = (
+        f"## 📄 Техническое задание\n\n"
+        f"**Товар:** {task.get('Название', '—')}\n"
+        f"**Категория:** {task.get('Категория', '—')}\n"
+        f"**Маркетплейс:** {task.get('Маркетплейс', '—')}\n\n"
+        f"**Описание:**\n{task.get('Описание', '—')}"
+    )
+
+    await query.message.reply_text(md_text, parse_mode="Markdown")
+
+    for i, photo_key in enumerate(['Фото 1', 'Фото 2', 'Фото 3']):
+        photo_url = task.get(photo_key)
+        if photo_url and photo_url.startswith("http"):
+            try:
+                await context.bot.send_photo(
+                    chat_id=query.message.chat_id,
+                    photo=photo_url
+                )
+            except Exception as e:
+                logger.error(f"Ошибка отправки фото {photo_url}: {e}")
+
+    keyboard = [[InlineKeyboardButton("Ещё одно ТЗ", callback_data="random_task")]]
+    await context.bot.send_message(
+        chat_id=query.message.chat_id,
+        text="Хочешь ещё одно ТЗ?",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
+
+async def show_tips(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    tips = (
+        "## 📌 Как использовать ТЗ в портфолио\n\n"
+        "1. **Сделайте 2–3 варианта** одной и той же инфографики с разным стилем.\n"
+        "2. **Добавьте пояснения** — почему выбрали цвета, шрифты, композицию.\n"
+        "3. **Покажите процесс**: скетч → прототип → финал.\n"
+        "4. **Разместите в Behance, Dribbble или Telegram** с хештегами #инфографика #дизайн"
+    )
+    keyboard = [[InlineKeyboardButton("Назад", callback_data="main_menu")]]
+    await query.edit_message_text(tips, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    keyboard = [
+        [InlineKeyboardButton("Получить случайное ТЗ", callback_data="random_task")],
+        [InlineKeyboardButton("Как использовать ТЗ", callback_data="tips")]
+    ]
+    await query.edit_message_text("Выберите действие:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    data = query.data
+
+    if data == "subscribe":
+        await show_channels(update, context)
+    elif data == "check_subscription":
+        await check_subscription(update, context)
+    elif data == "random_task":
+        await send_task(update, context)
+    elif data == "tips":
+        await show_tips(update, context)
+    elif data == "main_menu":
+        await main_menu(update, context)
+
+def main():
+    application = Application.builder().token(BOT_TOKEN).build()
+
+    conv_handler = ConversationHandler(
+        entry_points=[CommandHandler("start", start)],
+        states={
+            AWAITING_CHECK: [CallbackQueryHandler(button_handler)],
+        },
+        fallbacks=[CommandHandler("start", start)],
+    )
+
+    application.add_handler(conv_handler)
+    application.add_handler(CallbackQueryHandler(button_handler))
+
+    application.run_polling()
+
+if __name__ == "__main__":
+    main()
